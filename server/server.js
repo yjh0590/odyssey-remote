@@ -1,209 +1,213 @@
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 
 const PORT = 3000;
 const BIN_PATH = path.resolve(__dirname, '../bin/MonitorControl.exe');
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
+const MAX_BODY_BYTES = 4096;
 
-// Samsung Odyssey G50D VCP 0x60 codes:
-// PC (DP-1) = 15 (0x0F)
-// Nintendo Switch (HDMI-1) = 17 (0x11)
+// Samsung Odyssey G50D VCP 0x60 codes (verified on the real monitor):
+// PC (DP) = 15 (0x0F)
+// Nintendo Switch (HDMI) = 5 (0x05)
+// Samsung ignores the MCCS-standard HDMI codes 0x11/0x12 it advertises;
+// it switches on its own 0x05 / 0x06 instead.
 const INPUT_CODES = {
   pc: 15,
-  nintendo: 17
+  nintendo: 5
 };
 
-function runMonitorControl(args) {
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon'
+};
+
+function execMonitorControl(args) {
   return new Promise((resolve, reject) => {
-    execFile(BIN_PATH, args, (error, stdout, stderr) => {
-      if (error) {
-        // Try parsing stdout even if exit code is non-zero
-        try {
-          const json = JSON.parse(stdout.trim());
-          return resolve(json);
-        } catch {
-          return reject(error);
-        }
-      }
+    execFile(BIN_PATH, args, { timeout: 10000, windowsHide: true }, (error, stdout) => {
       try {
-        const json = JSON.parse(stdout.trim());
-        resolve(json);
-      } catch (e) {
-        resolve({ raw: stdout.trim() });
+        // The CLI prints a JSON error even when it exits non-zero
+        resolve(JSON.parse(stdout.trim()));
+      } catch {
+        reject(error || new Error(`Unexpected CLI output: ${stdout.trim()}`));
       }
     });
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  // CORS & Security headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+// DDC/CI shares one I2C bus, so run CLI calls strictly one at a time.
+let queue = Promise.resolve();
+function runMonitorControl(args) {
+  const job = queue.then(() => execMonitorControl(args));
+  queue = job.catch(() => {});
+  return job;
+}
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > MAX_BODY_BYTES) {
+        reject(new HttpError(413, 'Body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      let data;
+      try {
+        data = JSON.parse(body || '{}');
+      } catch {
+        return reject(new HttpError(400, 'Invalid JSON'));
+      }
+      if (data === null || typeof data !== 'object') return reject(new HttpError(400, 'Body must be a JSON object'));
+      resolve(data);
+    });
+    req.on('error', reject);
+  });
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+// CLI results carry an "error" field on failure
+function sendResult(res, result) {
+  sendJson(res, result.error ? 502 : 200, result);
+}
+
+function isIntInRange(v, min, max) {
+  return Number.isInteger(v) && v >= min && v <= max;
+}
+
+let cycleTimer = null;
+
+async function handleApi(req, res, pathname) {
+  if (pathname === '/api/status' && req.method === 'GET') {
+    return sendResult(res, await runMonitorControl(['status']));
   }
 
-  const url = new URL(req.url, `http://${req.headers.host}`);
-
-  // API Endpoints
-  if (url.pathname.startsWith('/api/')) {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-    try {
-      if (url.pathname === '/api/status' && req.method === 'GET') {
-        const status = await runMonitorControl(['status']);
-        res.writeHead(200);
-        res.end(JSON.stringify(status));
-        return;
-      }
-
-      if (url.pathname === '/api/brightness' && req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => { body += chunk; });
-        req.on('end', async () => {
-          try {
-            const data = JSON.parse(body || '{}');
-            let result;
-            if (data.action === 'up') {
-              result = await runMonitorControl(['brightness-up', String(data.step || 5)]);
-            } else if (data.action === 'down') {
-              result = await runMonitorControl(['brightness-down', String(data.step || 5)]);
-            } else if (typeof data.value === 'number') {
-              result = await runMonitorControl(['set-brightness', String(data.value)]);
-            } else {
-              res.writeHead(400);
-              res.end(JSON.stringify({ error: 'Invalid parameters' }));
-              return;
-            }
-            res.writeHead(200);
-            res.end(JSON.stringify(result));
-          } catch (err) {
-            res.writeHead(500);
-            res.end(JSON.stringify({ error: err.message }));
-          }
-        });
-        return;
-      }
-
-      if (url.pathname === '/api/input' && req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => { body += chunk; });
-        req.on('end', async () => {
-          try {
-            const data = JSON.parse(body || '{}');
-            let targetCode;
-            if (data.target === 'pc') targetCode = INPUT_CODES.pc;
-            else if (data.target === 'nintendo') targetCode = INPUT_CODES.nintendo;
-            else if (typeof data.code === 'number') targetCode = data.code;
-            else {
-              res.writeHead(400);
-              res.end(JSON.stringify({ error: 'Invalid input target. Use "pc", "nintendo", or numeric code.' }));
-              return;
-            }
-
-            const result = await runMonitorControl(['set-input', String(targetCode)]);
-            res.writeHead(200);
-            res.end(JSON.stringify(result));
-          } catch (err) {
-            res.writeHead(500);
-            res.end(JSON.stringify({ error: err.message }));
-          }
-        });
-        return;
-      }
-
-      // Safety test cycle: switch to Nintendo, wait seconds, then switch back to PC
-      if (url.pathname === '/api/test-cycle' && req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => { body += chunk; });
-        req.on('end', async () => {
-          try {
-            const data = JSON.parse(body || '{}');
-            const delaySec = Number(data.delaySec || 5);
-
-            // 1. Switch to Nintendo (17)
-            await runMonitorControl(['set-input', String(INPUT_CODES.nintendo)]);
-
-            // 2. Schedule switch back to PC (15)
-            setTimeout(async () => {
-              try {
-                console.log(`[Safety Cycle] Returning to PC (DP ${INPUT_CODES.pc})...`);
-                await runMonitorControl(['set-input', String(INPUT_CODES.pc)]);
-                console.log(`[Safety Cycle] Successfully returned to PC!`);
-              } catch (e) {
-                console.error(`[Safety Cycle] Return to PC failed:`, e);
-              }
-            }, delaySec * 1000);
-
-            res.writeHead(200);
-            res.end(JSON.stringify({
-              success: true,
-              message: `Switched to Nintendo. Will automatically switch back to PC in ${delaySec} seconds.`
-            }));
-          } catch (err) {
-            res.writeHead(500);
-            res.end(JSON.stringify({ error: err.message }));
-          }
-        });
-        return;
-      }
-
-      res.writeHead(404);
-      res.end(JSON.stringify({ error: 'API not found' }));
-      return;
-    } catch (e) {
-      res.writeHead(500);
-      res.end(JSON.stringify({ error: e.message }));
-      return;
+  if (pathname === '/api/brightness' && req.method === 'POST') {
+    const data = await readJson(req);
+    const step = data.step === undefined ? 5 : data.step;
+    if ((data.action === 'up' || data.action === 'down') && isIntInRange(step, 1, 100)) {
+      return sendResult(res, await runMonitorControl([`brightness-${data.action}`, String(step)]));
     }
+    if (isIntInRange(data.value, 0, 100)) {
+      return sendResult(res, await runMonitorControl(['set-brightness', String(data.value)]));
+    }
+    throw new HttpError(400, 'Use {"action":"up"|"down","step":1-100} or {"value":0-100}');
   }
 
-  // Static File Serving
-  let filePath = path.join(PUBLIC_DIR, url.pathname === '/' ? 'index.html' : url.pathname);
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  if (pathname === '/api/input' && req.method === 'POST') {
+    const data = await readJson(req);
+    let code;
+    if (Object.hasOwn(INPUT_CODES, String(data.target))) code = INPUT_CODES[data.target];
+    else if (isIntInRange(data.code, 0, 255)) code = data.code;
+    else throw new HttpError(400, 'Use {"target":"pc"|"nintendo"} or {"code":0-255}');
+    return sendResult(res, await runMonitorControl(['set-input', String(code)]));
+  }
+
+  // Safety test cycle: switch to Nintendo, wait, then switch back to PC
+  if (pathname === '/api/test-cycle' && req.method === 'POST') {
+    const data = await readJson(req);
+    const delaySec = data.delaySec === undefined ? 5 : data.delaySec;
+    if (!isIntInRange(delaySec, 1, 60)) throw new HttpError(400, 'delaySec must be an integer 1-60');
+    if (cycleTimer) throw new HttpError(409, 'A test cycle is already running');
+
+    const result = await runMonitorControl(['set-input', String(INPUT_CODES.nintendo)]);
+    if (result.error) return sendResult(res, result);
+
+    cycleTimer = setTimeout(async () => {
+      try {
+        console.log(`[Safety Cycle] Returning to PC (DP ${INPUT_CODES.pc})...`);
+        const back = await runMonitorControl(['set-input', String(INPUT_CODES.pc)]);
+        if (back.error) console.error('[Safety Cycle] Return to PC failed:', back.error);
+        else console.log('[Safety Cycle] Successfully returned to PC!');
+      } catch (e) {
+        console.error('[Safety Cycle] Return to PC failed:', e);
+      } finally {
+        cycleTimer = null;
+      }
+    }, delaySec * 1000);
+
+    return sendJson(res, 200, {
+      success: true,
+      message: `Switched to Nintendo. Will automatically switch back to PC in ${delaySec} seconds.`
+    });
+  }
+
+  throw new HttpError(404, 'API not found');
+}
+
+function serveStatic(res, pathname) {
+  const filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
   }
 
-  const ext = path.extname(filePath).toLowerCase();
-  const mimeTypes = {
-    '.html': 'text/html; charset=utf-8',
-    '.css': 'text/css; charset=utf-8',
-    '.js': 'text/javascript; charset=utf-8',
-    '.json': 'application/json; charset=utf-8',
-    '.png': 'image/png',
-    '.svg': 'image/svg+xml',
-    '.ico': 'image/x-icon'
-  };
-
   fs.readFile(filePath, (err, content) => {
     if (err) {
-      if (err.code === 'ENOENT') {
-        res.writeHead(404);
-        res.end('Not Found');
-      } else {
-        res.writeHead(500);
-        res.end('Server Error');
-      }
+      res.writeHead(err.code === 'ENOENT' ? 404 : 500);
+      res.end(err.code === 'ENOENT' ? 'Not Found' : 'Server Error');
       return;
     }
-    res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
     res.end(content);
   });
+}
+
+const server = http.createServer(async (req, res) => {
+  const { pathname } = new URL(req.url, 'http://localhost');
+
+  if (!pathname.startsWith('/api/')) {
+    serveStatic(res, pathname);
+    return;
+  }
+
+  // Log control actions (not the 3s status polling)
+  if (req.method === 'POST') {
+    res.on('finish', () => console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${pathname} -> ${res.statusCode}`));
+  }
+
+  try {
+    await handleApi(req, res, pathname);
+  } catch (e) {
+    if (!res.headersSent) sendJson(res, e.status || 500, { error: e.message });
+  }
 });
+
+function lanAddresses() {
+  return Object.values(os.networkInterfaces())
+    .flat()
+    .filter(a => a && a.family === 'IPv4' && !a.internal)
+    .map(a => a.address);
+}
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`=================================================`);
   console.log(` Odyssey G50D Wireless Remote Server Running!`);
   console.log(` Local PC URL : http://localhost:${PORT}`);
-  console.log(` iPhone URL   : http://192.168.0.2:${PORT}`);
+  const ips = lanAddresses();
+  if (ips.length === 0) console.log(' iPhone URL   : (no LAN IPv4 address found)');
+  for (const ip of ips) console.log(` iPhone URL   : http://${ip}:${PORT}`);
   console.log(`=================================================`);
 });
-

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace OdysseyRemote
@@ -69,9 +70,11 @@ namespace OdysseyRemote
             public string deviceName;
         }
 
-        static TargetMonitorInfo FindPrimaryMonitor()
+        // Picks the primary monitor. Falls back to another monitor only when it is the
+        // single DDC/CI-capable one, so we never silently drive the wrong screen.
+        static TargetMonitorInfo FindTargetMonitor(out string error)
         {
-            TargetMonitorInfo result = null;
+            List<TargetMonitorInfo> candidates = new List<TargetMonitorInfo>();
 
             EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdcMon, ref Rect rc, IntPtr data) =>
             {
@@ -79,38 +82,56 @@ namespace OdysseyRemote
                 mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
                 GetMonitorInfo(hMon, ref mi);
 
-                bool isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-                int w = rc.right - rc.left;
-                int h = rc.bottom - rc.top;
-
-                if (isPrimary || result == null)
+                uint count = 0;
+                if (GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, ref count) && count > 0)
                 {
-                    uint count = 0;
-                    if (GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, ref count) && count > 0)
+                    PHYSICAL_MONITOR[] phys = new PHYSICAL_MONITOR[count];
+                    if (GetPhysicalMonitorsFromHMONITOR(hMon, count, phys))
                     {
-                        PHYSICAL_MONITOR[] phys = new PHYSICAL_MONITOR[count];
-                        if (GetPhysicalMonitorsFromHMONITOR(hMon, count, phys))
-                        {
-                            result = new TargetMonitorInfo();
-                            result.hPhysical = phys[0].hPhysicalMonitor;
-                            result.allPhys = phys;
-                            result.physCount = count;
-                            result.width = w;
-                            result.height = h;
-                            result.isPrimary = isPrimary;
-                            result.deviceName = mi.szDevice;
-
-                            if (isPrimary)
-                            {
-                                return false;
-                            }
-                        }
+                        TargetMonitorInfo info = new TargetMonitorInfo();
+                        info.hPhysical = phys[0].hPhysicalMonitor;
+                        info.allPhys = phys;
+                        info.physCount = count;
+                        info.width = rc.right - rc.left;
+                        info.height = rc.bottom - rc.top;
+                        info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                        info.deviceName = mi.szDevice;
+                        candidates.Add(info);
                     }
                 }
                 return true;
             }, IntPtr.Zero);
 
-            return result;
+            TargetMonitorInfo chosen = candidates.Find(c => c.isPrimary);
+            if (chosen == null && candidates.Count == 1) chosen = candidates[0];
+
+            foreach (TargetMonitorInfo c in candidates)
+            {
+                if (c != chosen) DestroyPhysicalMonitors(c.physCount, c.allPhys);
+            }
+
+            if (chosen != null) error = null;
+            else if (candidates.Count == 0) error = "No DDC/CI capable monitor found";
+            else error = "Primary monitor has no DDC/CI and multiple other monitors exist";
+            return chosen;
+        }
+
+        static string JsonStr(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        static void Error(string message)
+        {
+            Console.WriteLine("{\"error\":\"" + JsonStr(message) + "\"}");
+        }
+
+        static bool TryParseUInt(string raw, out uint value)
+        {
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                return uint.TryParse(raw.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            return uint.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out value);
         }
 
         static int Main(string[] args)
@@ -122,10 +143,11 @@ namespace OdysseyRemote
             }
 
             string command = args[0].ToLowerInvariant();
-            TargetMonitorInfo target = FindPrimaryMonitor();
+            string findError;
+            TargetMonitorInfo target = FindTargetMonitor(out findError);
             if (target == null)
             {
-                Console.WriteLine("{\"error\": \"Primary monitor not found or DDC/CI unsupported\"}");
+                Error(findError);
                 return 1;
             }
 
@@ -144,7 +166,7 @@ namespace OdysseyRemote
 
                         Console.WriteLine(string.Format(
                             "{{\"success\":true,\"device\":\"{0}\",\"resolution\":\"{1}x{2}\",\"brightness\":{{\"current\":{3},\"max\":{4},\"supported\":{5}}},\"input\":{{\"current\":{6},\"currentHex\":\"0x{6:X2}\",\"supported\":{7}}}}}",
-                            target.deviceName, target.width, target.height,
+                            JsonStr(target.deviceName), target.width, target.height,
                             curB, maxB, bSuccess.ToString().ToLower(),
                             curIn, inSuccess.ToString().ToLower()
                         ));
@@ -159,16 +181,16 @@ namespace OdysseyRemote
                             Console.WriteLine(curB);
                             return 0;
                         }
-                        Console.WriteLine("{\"error\": \"Failed to read brightness\"}");
+                        Error("Failed to read brightness");
                         return 2;
                     }
 
                     case "set-brightness":
                     {
                         uint val = 0;
-                        if (args.Length < 2 || !uint.TryParse(args[1], out val))
+                        if (args.Length < 2 || !TryParseUInt(args[1], out val))
                         {
-                            Console.WriteLine("{\"error\": \"Invalid brightness value\"}");
+                            Error("Invalid brightness value");
                             return 3;
                         }
                         uint pvct = 0, curB = 0, maxB = 0;
@@ -177,10 +199,10 @@ namespace OdysseyRemote
 
                         if (SetVCPFeature(hPhys, VCP_BRIGHTNESS, val))
                         {
-                            Console.WriteLine(string.Format("{{\"success\":true,\"brightness\":{0}}}", val));
+                            Console.WriteLine(string.Format("{{\"success\":true,\"brightness\":{0},\"max\":{1}}}", val, maxB));
                             return 0;
                         }
-                        Console.WriteLine("{\"error\": \"Failed to set brightness\"}");
+                        Error("Failed to set brightness");
                         return 4;
                     }
 
@@ -189,25 +211,25 @@ namespace OdysseyRemote
                     {
                         uint step = 5;
                         uint s = 0;
-                        if (args.Length >= 2 && uint.TryParse(args[1], out s)) step = s;
+                        if (args.Length >= 2 && TryParseUInt(args[1], out s)) step = s;
 
                         uint pvct = 0, curB = 0, maxB = 0;
                         if (!GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_BRIGHTNESS, ref pvct, ref curB, ref maxB))
                         {
-                            Console.WriteLine("{\"error\": \"Failed to read brightness\"}");
+                            Error("Failed to read brightness");
                             return 5;
                         }
 
-                        int nextVal = (int)curB + (command == "brightness-up" ? (int)step : -(int)step);
+                        long nextVal = (long)curB + (command == "brightness-up" ? (long)step : -(long)step);
                         if (nextVal < 0) nextVal = 0;
-                        if (maxB > 0 && nextVal > (int)maxB) nextVal = (int)maxB;
+                        if (maxB > 0 && nextVal > maxB) nextVal = maxB;
 
                         if (SetVCPFeature(hPhys, VCP_BRIGHTNESS, (uint)nextVal))
                         {
                             Console.WriteLine(string.Format("{{\"success\":true,\"brightness\":{0},\"max\":{1}}}", nextVal, maxB));
                             return 0;
                         }
-                        Console.WriteLine("{\"error\": \"Failed to update brightness\"}");
+                        Error("Failed to update brightness");
                         return 6;
                     }
 
@@ -219,7 +241,7 @@ namespace OdysseyRemote
                             Console.WriteLine(string.Format("{{\"current\":{0},\"hex\":\"0x{0:X2}\"}}", curIn));
                             return 0;
                         }
-                        Console.WriteLine("{\"error\": \"Failed to read input source\"}");
+                        Error("Failed to read input source");
                         return 7;
                     }
 
@@ -227,19 +249,14 @@ namespace OdysseyRemote
                     {
                         if (args.Length < 2)
                         {
-                            Console.WriteLine("{\"error\": \"Target input value required (e.g. 15 for DP, 17 for HDMI)\"}");
+                            Error("Target input value required (e.g. 15 for DP, 5 for HDMI)");
                             return 8;
                         }
 
                         uint targetIn = 0;
-                        string raw = args[1];
-                        if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                        if (!TryParseUInt(args[1], out targetIn))
                         {
-                            targetIn = Convert.ToUInt32(raw.Substring(2), 16);
-                        }
-                        else if (!uint.TryParse(raw, out targetIn))
-                        {
-                            Console.WriteLine("{\"error\": \"Invalid input value format\"}");
+                            Error("Invalid input value format");
                             return 9;
                         }
 
@@ -248,21 +265,18 @@ namespace OdysseyRemote
                             Console.WriteLine(string.Format("{{\"success\":true,\"targetInput\":{0},\"targetHex\":\"0x{0:X2}\"}}", targetIn));
                             return 0;
                         }
-                        Console.WriteLine("{\"error\": \"Failed to switch input source\"}");
+                        Error("Failed to switch input source");
                         return 10;
                     }
 
                     default:
-                        PrintHelp();
-                        return 0;
+                        Error("Unknown command: " + command);
+                        return 11;
                 }
             }
             finally
             {
-                if (target.allPhys != null && target.physCount > 0)
-                {
-                    DestroyPhysicalMonitors(target.physCount, target.allPhys);
-                }
+                DestroyPhysicalMonitors(target.physCount, target.allPhys);
             }
         }
 
@@ -277,7 +291,7 @@ namespace OdysseyRemote
             Console.WriteLine("  brightness-up [step]   - Increase brightness (default step: 5)");
             Console.WriteLine("  brightness-down [step] - Decrease brightness (default step: 5)");
             Console.WriteLine("  get-input              - Get current input source code");
-            Console.WriteLine("  set-input <code|hex>   - Switch input (e.g. 15 / 0x0F for DP/PC, 17 / 0x11 for HDMI)");
+            Console.WriteLine("  set-input <code|hex>   - Switch input (e.g. 15 / 0x0F for DP/PC, 5 / 0x05 for HDMI)");
         }
     }
 }

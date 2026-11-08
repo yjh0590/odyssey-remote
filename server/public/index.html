@@ -8,6 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="오디세이 리모컨">
   <link rel="apple-touch-icon" href="icon.png">
+  <link rel="manifest" href="manifest.json">
   <style>
     :root {
       --bg: #121418;
@@ -324,7 +325,7 @@
     <div class="card">
       <div class="card-title">외부 입력 전환</div>
       <div class="input-grid">
-        <button class="input-btn active-pc" id="btnPC" onclick="switchInput('pc')">
+        <button class="input-btn" id="btnPC" onclick="switchInput('pc')">
           <div class="icon">💻</div>
           <div class="name">PC 화면</div>
           <div class="desc">DisplayPort (0x0F)</div>
@@ -332,7 +333,7 @@
         <button class="input-btn" id="btnNintendo" onclick="switchInput('nintendo')">
           <div class="icon">🎮</div>
           <div class="name">닌텐도 스위치</div>
-          <div class="desc">HDMI (0x11)</div>
+          <div class="desc">HDMI (0x05)</div>
         </button>
       </div>
     </div>
@@ -342,7 +343,7 @@
       <div class="brightness-header">
         <div class="card-title">화면 밝기 조절</div>
         <div>
-          <span class="brightness-value" id="brightVal">35</span>
+          <span class="brightness-value" id="brightVal">–</span>
           <span class="brightness-max" id="brightMax">/ 50</span>
         </div>
       </div>
@@ -379,9 +380,8 @@
   <div class="toast" id="toast">메시지</div>
 
   <script>
-    function vibrate() {
-      if (navigator.vibrate) navigator.vibrate(20);
-    }
+    // True while the user is dragging the slider, so polling doesn't fight the finger
+    let sliderDragging = false;
 
     function showToast(msg) {
       const toast = document.getElementById('toast');
@@ -399,19 +399,17 @@
         document.getElementById('statusDot').classList.remove('offline');
         document.getElementById('statusText').innerText = '연결됨';
 
-        if (data.brightness) {
+        if (data.brightness && data.brightness.supported && !sliderDragging) {
           const cur = data.brightness.current;
           const max = data.brightness.max || 50;
           document.getElementById('brightVal').innerText = cur;
           document.getElementById('brightMax').innerText = '/ ' + max;
           const slider = document.getElementById('brightSlider');
           slider.max = max;
-          if (!slider.matches(':active')) {
-            slider.value = cur;
-          }
+          slider.value = cur;
         }
 
-        if (data.input) {
+        if (data.input && data.input.supported) {
           const code = data.input.current;
           const btnPC = document.getElementById('btnPC');
           const btnNin = document.getElementById('btnNintendo');
@@ -421,7 +419,7 @@
 
           if (code === 15) {
             btnPC.classList.add('active-pc');
-          } else if (code === 17) {
+          } else if (code === 5) {
             btnNin.classList.add('active-nintendo');
           }
         }
@@ -432,7 +430,6 @@
     }
 
     async function switchInput(target) {
-      vibrate();
       showToast(target === 'pc' ? '💻 PC 화면으로 전환 중...' : '🎮 닌텐도 화면으로 전환 중...');
       try {
         const res = await fetch('/api/input', {
@@ -452,11 +449,12 @@
     }
 
     function onSliderInput(val) {
+      sliderDragging = true;
       document.getElementById('brightVal').innerText = val;
     }
 
     async function onSliderChange(val) {
-      vibrate();
+      sliderDragging = false;
       try {
         const res = await fetch('/api/brightness', {
           method: 'POST',
@@ -466,6 +464,8 @@
         const data = await res.json();
         if (data.success) {
           showToast(`밝기 ${data.brightness} 설정됨`);
+        } else {
+          showToast('❌ 밝기 설정 실패: ' + (data.error || '알 수 없음'));
         }
       } catch (e) {
         showToast('❌ 밝기 설정 오류');
@@ -473,7 +473,6 @@
     }
 
     async function stepBrightness(action) {
-      vibrate();
       try {
         const res = await fetch('/api/brightness', {
           method: 'POST',
@@ -485,6 +484,8 @@
           document.getElementById('brightVal').innerText = data.brightness;
           document.getElementById('brightSlider').value = data.brightness;
           showToast(`밝기 ${data.brightness} 설정됨`);
+        } else {
+          showToast('❌ 밝기 조절 실패: ' + (data.error || '알 수 없음'));
         }
       } catch (e) {
         showToast('❌ 오류 발생');
@@ -493,11 +494,11 @@
 
     async function setPreset(val) {
       document.getElementById('brightSlider').value = val;
+      document.getElementById('brightVal').innerText = val;
       await onSliderChange(val);
     }
 
     async function runSafetyTest() {
-      vibrate();
       if (!confirm('닌텐도로 전환된 후 5초 뒤 자동으로 PC로 복귀합니다. 진행하시겠습니까?')) return;
       showToast('🔄 닌텐도로 전환 후 5초 뒤 자동 복귀합니다...');
       try {
@@ -509,6 +510,8 @@
         const data = await res.json();
         if (data.success) {
           setTimeout(fetchStatus, 6000);
+        } else {
+          showToast('❌ 테스트 실패: ' + (data.error || '알 수 없음'));
         }
       } catch (e) {
         showToast('❌ 테스트 실패');

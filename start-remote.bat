@@ -10,7 +10,7 @@ echo [1] PC 브라우저 접속 주소:
 echo     http://localhost:3000
 echo.
 echo [2] 아이폰(Safari) 접속 주소 (동일 Wi-Fi 연결):
-echo     http://192.168.0.2:3000
+echo     아래 서버 로그의 "iPhone URL" 주소를 사용하세요.
 echo.
 echo * 팁: 아이폰 Safari에서 접속 후 [공유] -> [홈 화면에 추가]를
 echo   누르면 진짜 리모컨 앱처럼 주소창 없이 전체화면으로 쓸 수 있습니다!
