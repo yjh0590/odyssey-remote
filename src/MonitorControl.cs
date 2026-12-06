@@ -57,6 +57,8 @@ namespace OdysseyRemote
 
         const uint MONITORINFOF_PRIMARY = 1;
         const byte VCP_BRIGHTNESS = 0x10;
+        const byte VCP_CONTRAST = 0x12;
+        const byte VCP_RESTORE_LUMINANCE = 0x04;
         const byte VCP_INPUT_SOURCE = 0x60;
 
         class TargetMonitorInfo
@@ -163,14 +165,51 @@ namespace OdysseyRemote
                         bool bSuccess = GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_BRIGHTNESS, ref pvct, ref curB, ref maxB);
                         uint curIn = 0, maxIn = 0;
                         bool inSuccess = GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_INPUT_SOURCE, ref pvct, ref curIn, ref maxIn);
+                        uint curC = 0, maxC = 0;
+                        bool cSuccess = GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_CONTRAST, ref pvct, ref curC, ref maxC);
 
                         Console.WriteLine(string.Format(
-                            "{{\"success\":true,\"device\":\"{0}\",\"resolution\":\"{1}x{2}\",\"brightness\":{{\"current\":{3},\"max\":{4},\"supported\":{5}}},\"input\":{{\"current\":{6},\"currentHex\":\"0x{6:X2}\",\"supported\":{7}}}}}",
+                            "{{\"success\":true,\"device\":\"{0}\",\"resolution\":\"{1}x{2}\",\"brightness\":{{\"current\":{3},\"max\":{4},\"supported\":{5}}},\"input\":{{\"current\":{6},\"currentHex\":\"0x{6:X2}\",\"supported\":{7}}},\"contrast\":{{\"current\":{8},\"max\":{9},\"supported\":{10}}}}}",
                             JsonStr(target.deviceName), target.width, target.height,
                             curB, maxB, bSuccess.ToString().ToLower(),
-                            curIn, inSuccess.ToString().ToLower()
+                            curIn, inSuccess.ToString().ToLower(),
+                            curC, maxC, cSuccess.ToString().ToLower()
                         ));
                         return 0;
+                    }
+
+                    // MCCS 0x04: restore factory luminance/contrast. On the G50D's HDMI input this is
+                    // the only DDC way to raise the backlight again (factory = brightness 50, contrast 50).
+                    case "restore-luminance":
+                    {
+                        if (SetVCPFeature(hPhys, VCP_RESTORE_LUMINANCE, 1))
+                        {
+                            Console.WriteLine("{\"success\":true}");
+                            return 0;
+                        }
+                        Error("Failed to restore factory luminance");
+                        return 12;
+                    }
+
+                    case "set-contrast":
+                    {
+                        uint val = 0;
+                        if (args.Length < 2 || !TryParseUInt(args[1], out val))
+                        {
+                            Error("Invalid contrast value");
+                            return 3;
+                        }
+                        uint pvct = 0, curC = 0, maxC = 0;
+                        GetVCPFeatureAndVCPFeatureReply(hPhys, VCP_CONTRAST, ref pvct, ref curC, ref maxC);
+                        if (maxC > 0 && val > maxC) val = maxC;
+
+                        if (SetVCPFeature(hPhys, VCP_CONTRAST, val))
+                        {
+                            Console.WriteLine(string.Format("{{\"success\":true,\"contrast\":{0},\"max\":{1}}}", val, maxC));
+                            return 0;
+                        }
+                        Error("Failed to set contrast");
+                        return 4;
                     }
 
                     case "get-brightness":
@@ -290,6 +329,8 @@ namespace OdysseyRemote
             Console.WriteLine("  set-brightness <val>   - Set brightness (0..50)");
             Console.WriteLine("  brightness-up [step]   - Increase brightness (default step: 5)");
             Console.WriteLine("  brightness-down [step] - Decrease brightness (default step: 5)");
+            Console.WriteLine("  set-contrast <val>     - Set contrast (0..50)");
+            Console.WriteLine("  restore-luminance      - Restore factory brightness/contrast (VCP 0x04)");
             Console.WriteLine("  get-input              - Get current input source code");
             Console.WriteLine("  set-input <code|hex>   - Switch input (e.g. 15 / 0x0F for DP/PC, 5 / 0x05 for HDMI)");
         }

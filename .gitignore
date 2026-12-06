@@ -14,3 +14,6 @@ Thumbs.db
 # Environment
 .env
 .env.local
+
+# Remote PIN (generated on first run)
+server/.remote-pin
